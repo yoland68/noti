@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""noti — show a macOS notification and POST to the remote notification server.
+
+Reads a Claude Code hook JSON payload from stdin (fields used: .message, .session_id).
+
+Env vars:
+  NOTI_URL — override the remote endpoint (default http://100.65.75.122:8765/notify)
+"""
+
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime
+
+DEFAULT_URL = "http://100.65.75.122:8765/notify"
+TITLE = "Claude Code"
+DURATION_MS = 8000
+LOG_PATH = "/tmp/claude-notifications.log"
+REMOTE_TIMEOUT_S = 3
+
+DEFAULTS_BY_EVENT = {
+    "Stop": {"message": "Task finished", "sound": "/System/Library/Sounds/Hero.aiff"},
+    "Notification": {"message": "(no message)", "sound": "/System/Library/Sounds/Glass.aiff"},
+}
+FALLBACK_DEFAULTS = DEFAULTS_BY_EVENT["Notification"]
+
+
+def applescript_escape(s: str) -> str:
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def main() -> int:
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        payload = {}
+
+    defaults = DEFAULTS_BY_EVENT.get(payload.get("hook_event_name", ""), FALLBACK_DEFAULTS)
+    message = payload.get("message") or defaults["message"]
+    sound_path = defaults["sound"]
+    session = (payload.get("session_id") or "unknown")[:8]
+
+    try:
+        with open(LOG_PATH, "a") as f:
+            ts = datetime.now().strftime("%a %b %d %H:%M:%S %Y")
+            f.write(f"[{ts}] session={session} msg={message}\n")
+    except OSError:
+        pass
+
+    now_hm = datetime.now().strftime("%H:%M")
+    display_msg = f"{message} [{session}] @ {now_hm}"
+    script = (
+        f'display notification "{applescript_escape(display_msg)}" '
+        f'with title "{applescript_escape(TITLE)}"'
+    )
+    subprocess.run(["osascript", "-e", script], check=False)
+
+    url = os.environ.get("NOTI_URL", DEFAULT_URL)
+    body = json.dumps(
+        {"title": TITLE, "message": message, "duration_ms": DURATION_MS}
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    try:
+        urllib.request.urlopen(req, timeout=REMOTE_TIMEOUT_S).read()
+    except (urllib.error.URLError, TimeoutError, OSError):
+        pass
+
+    subprocess.run(["afplay", sound_path], check=False)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
